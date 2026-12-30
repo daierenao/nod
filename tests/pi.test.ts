@@ -17006,6 +17006,55 @@ test('preparation reserves model cost before dispatch and blocks a request witho
   assert.equal(reservedOutput, sent[0]);
 });
 
+test('preparation reservations release only Pi requests cancelled before dispatch', async () => {
+  for (const outcome of [
+    'before dispatch',
+    'provider error',
+    'transport error',
+    'cancelled after dispatch',
+  ]) {
+    const controller = new AbortController();
+    const settlements: Array<number | null> = [];
+    let calls = 0;
+    const access = smallContextAccess('compatible', `fixture-cancel-${outcome}`, 8192);
+    access.definition.spec.cost = { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 2 };
+    access.reserve = async () => {
+      if (outcome === 'before dispatch') controller.abort();
+      return async (spent) => {
+        settlements.push(spent);
+      };
+    };
+    const { runtime, model } = await createPiModelRuntime(access);
+    const result = await runtime.completeSimple(
+      model,
+      { messages: [{ role: 'user', content: 'Synthetic budget cancellation', timestamp: 1 }] },
+      {
+        maxTokens: 100,
+        maxRetries: 0,
+        signal: controller.signal,
+        fetch: async () => {
+          calls++;
+          if (outcome === 'transport error')
+            throw new Error('Synthetic connection lost after dispatch.');
+          if (outcome === 'cancelled after dispatch') controller.abort();
+          return Response.json(
+            { error: { message: 'Synthetic provider failure' } },
+            { status: 503 },
+          );
+        },
+      },
+    );
+    assert.equal(calls, outcome === 'before dispatch' ? 0 : 1);
+    assert.equal(
+      result.stopReason,
+      outcome === 'provider error' || outcome === 'transport error' ? 'error' : 'aborted',
+      `${outcome}: ${result.errorMessage}`,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(settlements, [outcome === 'before dispatch' ? 0 : null]);
+  }
+});
+
 test('Ollama discovery uses the loaded context for model registration and completion limits', async (t) => {
   const { createServer } = await import('node:http');
   const calls: string[] = [];

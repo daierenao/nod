@@ -1560,6 +1560,7 @@ export async function createPiModelRuntime(
     let requestFailure: ModelFailure | undefined;
     let completeRequest: ((error?: string, status?: number) => Promise<void>) | undefined;
     let settleBudget: ((spentUsd: number | null) => Promise<void>) | undefined;
+    let cancelledBeforeDispatch = false;
     const silence = new AbortController();
     const quiet = { ms: 0, streaming: false };
     let silenceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1597,10 +1598,13 @@ export async function createPiModelRuntime(
       ? { ...sent, messages: portableToolCallIds(sent.messages, target.id) }
       : sent;
     const output = Math.min(options?.maxTokens ?? target.maxTokens, target.maxTokens);
+    const signal = options?.signal
+      ? AbortSignal.any([options.signal, silence.signal])
+      : silence.signal;
     const upstream = stream(target, replay, {
       ...options,
       ...(claudeCli ? {} : { identity: nodIdentity }),
-      signal: options?.signal ? AbortSignal.any([options.signal, silence.signal]) : silence.signal,
+      signal,
       maxTokens: output,
       maxRetries: 0,
       ...(access.provider === 'compatible' ? { timeoutMs: localModelSilenceMs } : {}),
@@ -1716,6 +1720,7 @@ export async function createPiModelRuntime(
           throw error;
         }
         phase = 'payload';
+        cancelledBeforeDispatch = signal.aborted;
         if (!claudeTransport) armSilence(false);
         return prepared;
       },
@@ -1774,7 +1779,9 @@ export async function createPiModelRuntime(
           }
           if (event.type === 'done' || event.type === 'error') {
             const message = event.type === 'done' ? event.message : event.error;
-            await settleBudget?.(piUsageMetrics(message.usage).costUsd ?? null);
+            await settleBudget?.(
+              cancelledBeforeDispatch ? 0 : (piUsageMetrics(message.usage).costUsd ?? null),
+            );
             requestFacts.set(message, {
               requestPhase: phase,
               requestKind: cacheWarm ? 'cache_warm' : 'regular',
